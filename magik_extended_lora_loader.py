@@ -5,6 +5,7 @@ import logging
 import os
 import tempfile
 import threading
+import uuid
 
 import folder_paths
 from aiohttp import web
@@ -24,15 +25,9 @@ PREVIEW_LINKS_LOCK = threading.Lock()
 
 
 def _data_dir():
-    """
-    Node data (presets, preview links) lives in the ComfyUI user directory
-    so it survives node updates. Falls back to the node folder if the user
-    directory is unavailable. Custom preview files themselves live in
-    _previews_dir().
-    """
     try:
         base = folder_paths.get_user_directory()
-    except Exception:  # pylint: disable=broad-except
+    except Exception:
         base = None
 
     if not base:
@@ -67,11 +62,6 @@ def _is_within_loras_folder(path):
 
 
 def load_stack_presets():
-    """
-    Returns {name: {"description": str, "loras": [entry, ...]}}.
-    Raises if the file exists but is corrupt, so a later save can never
-    silently overwrite it.
-    """
     path = _stack_presets_path()
     if not os.path.exists(path):
         return {}
@@ -108,7 +98,6 @@ def _preview_links_path():
 
 
 def _previews_dir():
-    """Custom preview files live in DEFAULT_PREVIEWS_DIR unless overridden via env var."""
     return os.environ.get(PREVIEWS_DIR_ENV_VAR) or DEFAULT_PREVIEWS_DIR
 
 
@@ -166,7 +155,6 @@ def _sidecar_cover_path(full_lora_path):
 
 
 def _linked_preview_files(link):
-    """Normalized [(file_name, kind), ...] for a preview_links entry (legacy single-file format supported)."""
     files = link.get("files") if isinstance(link, dict) else None
 
     if not isinstance(files, list):
@@ -187,10 +175,6 @@ def _linked_preview_files(link):
 
 
 def _resolve_previews(lora_name, full_lora_path):
-    """
-    All previews for a LoRA as a list of (path, kind, custom): every custom
-    uploaded file first, then every sidecar image next to the LoRA file.
-    """
     with PREVIEW_LINKS_LOCK:
         links = load_preview_links()
 
@@ -211,7 +195,6 @@ def _resolve_previews(lora_name, full_lora_path):
 
 
 def _preview_token(path):
-    """Stable cache token for a preview file; changes when the file changes on disk."""
     try:
         st = os.stat(path)
         return f"{st.st_mtime_ns:x}-{st.st_size:x}"
@@ -241,7 +224,7 @@ def _sanitize_stack_preset(data):
 
         try:
             strength = float(entry.get("strength_model", 1.0))
-        except ValueError:  # pylint: disable=broad-except
+        except ValueError:
             strength = 1.0
 
         clean_entry = {
@@ -277,7 +260,7 @@ class MagikExtendedLoraLoader(LoraLoaderModelOnly):
         loras = [""]
         try:
             loras += [x for x in folder_paths.get_filename_list("loras") if isinstance(x, str) and x]
-        except Exception:  # pylint: disable=broad-except
+        except Exception:
             pass
 
         required = {
@@ -319,7 +302,7 @@ class MagikExtendedLoraLoader(LoraLoaderModelOnly):
 
         try:
             parsed = json.loads(raw_value)
-        except (ValueError, TypeError):  # pylint: disable=broad-except
+        except (ValueError, TypeError):
             return []
 
         if not isinstance(parsed, list):
@@ -362,10 +345,9 @@ class MagikExtendedLoraLoader(LoraLoaderModelOnly):
 
             try:
                 strength_model = float(entry.get("strength_model", 1.0))
-            except ValueError:  # pylint: disable=broad-except
+            except ValueError:
                 strength_model = 1.0
 
-            # Check if this LoRA should be exported - default to True if export field doesn't exist (for backward compatibility)
             export_enabled = entry.get("export", True)
             if isinstance(export_enabled, str):
                 export_enabled = export_enabled.strip().lower() not in ("false", "0", "no", "off")
@@ -389,7 +371,6 @@ class MagikExtendedLoraLoader(LoraLoaderModelOnly):
             if triggers:
                 prompt_parts.append(triggers)
 
-            # Add to export string if enabled
             if export_enabled:
                 export_parts.append(f"{lora_name}-{strength_model}")
 
@@ -483,16 +464,20 @@ class GetLoraPreviewEndpoint(web.View):
             return web.Response(status=500, text=f"Failed to read preview links: {e}")
 
         if self.request.query.get("info"):
+            previews_info = []
+            for i, (path, kind, custom) in enumerate(previews):
+                info = {
+                    "index": i,
+                    "kind": kind,
+                    "custom": custom,
+                    "token": _preview_token(path),
+                }
+                if custom:
+                    info["file"] = os.path.basename(path)
+                previews_info.append(info)
+
             return web.json_response({
-                "previews": [
-                    {
-                        "index": i,
-                        "kind": kind,
-                        "custom": custom,
-                        "token": _preview_token(path),
-                    }
-                    for i, (path, kind, custom) in enumerate(previews)
-                ],
+                "previews": previews_info,
                 "kind": previews[0][1] if previews else None,
                 "custom": previews[0][2] if previews else False,
             })
@@ -513,8 +498,6 @@ class GetLoraPreviewEndpoint(web.View):
 
         if chosen:
             response = web.FileResponse(chosen[0])
-            # Safe to cache long-term: the frontend embeds the per-file version
-            # token (mtime+size) in the URL, so a changed file gets a new URL.
             response.headers["Cache-Control"] = "public, max-age=86400"
             return response
 
@@ -538,58 +521,66 @@ class SetLoraPreviewEndpoint(web.View):
         ):
             return web.Response(status=404, text="LoRA not found")
 
+        # Reject oversized uploads before parsing the multipart body, so
+        # aiohttp never buffers an oversized request (restored from GitHub).
+        if self.request.content_length and self.request.content_length > MAX_PREVIEW_UPLOAD_BYTES:
+            return web.Response(status=413, text="Preview file too large")
+
         try:
             post_data = await self.request.post()
         except Exception:
             return web.Response(status=400, text="Invalid multipart body")
 
-        upload = post_data.get("file")
-        if upload is None or not getattr(upload, "filename", ""):
-            return web.Response(status=400, text="Missing 'file' field")
+        uploads = post_data.getall("file")
+        if not uploads:
+            return web.Response(status=400, text="Missing 'file' field(s)")
 
-        ext = os.path.splitext(upload.filename)[1].lower()
-        if ext in PREVIEW_IMAGE_EXTENSIONS:
-            kind = "image"
-        elif ext in PREVIEW_VIDEO_EXTENSIONS:
-            kind = "video"
-        else:
-            return web.Response(status=400, text=f"Unsupported preview type: {ext or 'unknown'}")
-
-        if self.request.content_length and self.request.content_length > MAX_PREVIEW_UPLOAD_BYTES:
-            return web.Response(status=413, text="Preview file too large")
-
-        digest = hashlib.sha1(lora_name.encode("utf-8")).hexdigest()[:16]
-        safe_name = digest + ext
-
+        uploaded_links = []
         previews_dir = _previews_dir()
         os.makedirs(previews_dir, exist_ok=True)
-        target_path = os.path.join(previews_dir, safe_name)
 
-        fd, tmp_path = tempfile.mkstemp(dir=previews_dir, suffix=".tmp")
-        try:
-            written = 0
-            with os.fdopen(fd, "wb") as f:
-                while True:
-                    chunk = upload.file.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    written += len(chunk)
-                    if written > MAX_PREVIEW_UPLOAD_BYTES:
-                        raise ValueError("Preview file too large")
-                    f.write(chunk)
-            os.replace(tmp_path, target_path)
-        except ValueError as e:
+        for upload in uploads:
+            if not getattr(upload, "filename", ""):
+                continue
+
+            ext = os.path.splitext(upload.filename)[1].lower()
+            if ext in PREVIEW_IMAGE_EXTENSIONS:
+                kind = "image"
+            elif ext in PREVIEW_VIDEO_EXTENSIONS:
+                kind = "video"
+            else:
+                continue
+
+            digest = hashlib.sha1(lora_name.encode("utf-8")).hexdigest()[:16]
+            unique_id = uuid.uuid4().hex[:8]
+            safe_name = f"{digest}_{unique_id}{ext}"
+
+            target_path = os.path.join(previews_dir, safe_name)
+
+            fd, tmp_path = tempfile.mkstemp(dir=previews_dir, suffix=".tmp")
             try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-            return web.Response(status=413, text=str(e))
-        except Exception:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-            raise
+                written = 0
+                with os.fdopen(fd, "wb") as f:
+                    while True:
+                        chunk = upload.file.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > MAX_PREVIEW_UPLOAD_BYTES:
+                            raise ValueError(f"Preview file '{upload.filename}' too large")
+                        f.write(chunk)
+                os.replace(tmp_path, target_path)
+                uploaded_links.append({"file": safe_name, "kind": kind})
+            except Exception as e:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+                logging.warning("Failed to save uploaded preview %s: %s", upload.filename, e)
+                continue
+
+        if not uploaded_links:
+            return web.Response(status=400, text="No valid preview files were uploaded")
 
         try:
             with PREVIEW_LINKS_LOCK:
@@ -601,52 +592,134 @@ class SetLoraPreviewEndpoint(web.View):
                 if not isinstance(files, list):
                     legacy_file = link.get("file")
                     files = [{"file": legacy_file, "kind": link.get("kind")}] if legacy_file else []
-                files = [f for f in files if isinstance(f, dict) and f.get("file") != safe_name]
-                files.append({"file": safe_name, "kind": kind})
+
+                files.extend(uploaded_links)
                 link["files"] = files
-                link["file"] = safe_name
-                link["kind"] = kind
+                link["file"] = uploaded_links[-1]["file"]
+                link["kind"] = uploaded_links[-1]["kind"]
+
                 links[lora_name] = link
                 save_preview_links(links)
         except Exception as e:
-            return web.Response(status=500, text=f"Failed to save preview link: {e}")
+            return web.Response(status=500, text=f"Failed to save preview links: {e}")
 
-        return web.json_response({"name": lora_name, "file": safe_name, "kind": kind})
+        return web.json_response({"name": lora_name, "files": uploaded_links})
 
     async def delete(self):
         lora_name = self.request.query.get("name", "")
         if not lora_name:
             return web.Response(status=400, text="Missing 'name'")
 
+        file_to_remove = self.request.query.get("file")
+        if file_to_remove:
+            file_to_remove = os.path.basename(file_to_remove)
+
         try:
             with PREVIEW_LINKS_LOCK:
                 links = load_preview_links()
-                link = links.pop(lora_name, None)
-                save_preview_links(links)
+                link = links.get(lora_name)
+
+                if not isinstance(link, dict):
+                    return web.Response(status=404, text="Preview link not found")
+
+                if file_to_remove:
+                    files = link.get("files")
+                    if not isinstance(files, list):
+                        legacy_file = link.get("file")
+                        files = [{"file": legacy_file, "kind": link.get("kind")}] if legacy_file else []
+                    
+                    new_files = [f for f in files if isinstance(f, dict) and f.get("file") != file_to_remove]
+                    
+                    if len(new_files) == len(files):
+                        return web.Response(status=404, text="File not found in previews")
+                    
+                    link["files"] = new_files
+                    
+                    if link.get("file") == file_to_remove:
+                        link.pop("file", None)
+                        link.pop("kind", None)
+                        
+                    if not new_files and not link.get("file"):
+                        links.pop(lora_name, None)
+                    else:
+                        links[lora_name] = link
+                    
+                    save_preview_links(links)
+                    
+                    preview_path = os.path.join(_previews_dir(), file_to_remove)
+                    if _is_within_directory(_previews_dir(), preview_path) and os.path.isfile(preview_path):
+                        try:
+                            os.remove(preview_path)
+                        except OSError:
+                            pass
+                else:
+                    link = links.pop(lora_name, None)
+                    save_preview_links(links)
+                    if isinstance(link, dict):
+                        for file_name, _kind in _linked_preview_files(link):
+                            preview_path = os.path.join(_previews_dir(), file_name)
+                            if _is_within_directory(_previews_dir(), preview_path) and os.path.isfile(preview_path):
+                                try:
+                                    os.remove(preview_path)
+                                except OSError:
+                                    pass
         except Exception as e:
             return web.Response(status=500, text=f"Failed to update preview links: {e}")
 
-        if isinstance(link, dict):
-            for file_name, _kind in _linked_preview_files(link):
-                preview_path = os.path.join(_previews_dir(), file_name)
-                if _is_within_directory(_previews_dir(), preview_path) and os.path.isfile(preview_path):
-                    try:
-                        os.remove(preview_path)
-                    except OSError:
-                        pass
+        return web.json_response({"name": lora_name})
 
+
+@PromptServer.instance.routes.view("/magik_extended_lora_loader/reorder_lora_preview")
+class ReorderLoraPreviewEndpoint(web.View):
+    async def post(self):
+        lora_name = self.request.query.get("name", "")
+        if not lora_name:
+            return web.Response(status=400, text="Missing 'name'")
+        
+        lora_name = os.path.normpath(lora_name.replace("\\", "/"))
+        
+        try:
+            payload = await self.request.json()
+        except Exception:
+            return web.Response(status=400, text="Invalid JSON body")
+        
+        files = payload.get("files")
+        if not isinstance(files, list):
+            return web.Response(status=400, text="'files' must be a list")
+        
+        try:
+            with PREVIEW_LINKS_LOCK:
+                links = load_preview_links()
+                link = links.get(lora_name)
+                if not isinstance(link, dict):
+                    return web.Response(status=404, text="Preview link not found")
+                
+                current_files = link.get("files")
+                if not isinstance(current_files, list):
+                    current_files = []
+                
+                file_map = {f.get("file"): f for f in current_files if isinstance(f, dict)}
+                
+                new_files = []
+                for f_name in files:
+                    if f_name in file_map:
+                        new_files.append(file_map[f_name])
+                
+                for f in current_files:
+                    if isinstance(f, dict) and f not in new_files:
+                        new_files.append(f)
+                
+                link["files"] = new_files
+                links[lora_name] = link
+                save_preview_links(links)
+        except Exception as e:
+            return web.Response(status=500, text=f"Failed to reorder previews: {e}")
+        
         return web.json_response({"name": lora_name})
 
 
 @PromptServer.instance.routes.view("/magik_extended_lora_loader/stack_presets")
 class StackPresetsEndpoint(web.View):
-    """
-    GET              -> {"presets": [names]}
-    GET ?name=X      -> {"name": X, "preset": {...}}
-    POST {name, preset} -> saves (overwrites) a preset
-    DELETE ?name=X   -> removes a preset
-    """
-
     async def get(self):
         try:
             with STACK_PRESETS_LOCK:
@@ -689,7 +762,7 @@ class StackPresetsEndpoint(web.View):
                 presets = load_stack_presets()
                 presets[name] = preset
                 save_stack_presets(presets)
-        except Exception as e:  # pylint: disable=broad-except
+        except Exception as e:
             return web.Response(status=500, text=f"Failed to save preset: {e}")
 
         return web.json_response({"name": name})
@@ -707,7 +780,7 @@ class StackPresetsEndpoint(web.View):
 
                 del presets[name]
                 save_stack_presets(presets)
-        except Exception as e:  # pylint: disable=broad-except
+        except Exception as e:
             return web.Response(status=500, text=f"Failed to delete preset: {e}")
 
         return web.json_response({"name": name})

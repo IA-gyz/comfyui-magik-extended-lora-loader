@@ -24,7 +24,7 @@ app.registerExtension({
 
         const createEmptyEntry = () => ({
             enabled: true,
-            export: true,  // New field for export control
+            export: true,
             lora_name: "",
             strength_model: 1.0,
             description: "",
@@ -36,7 +36,7 @@ app.registerExtension({
 
             const result = {
                 enabled: entry?.enabled !== false,
-                export: entry?.export !== false,  // New field for export control
+                export: entry?.export !== false,
                 lora_name: typeof entry?.lora_name === "string" ? entry.lora_name : "",
                 strength_model: Number.isFinite(strength) ? strength : 1.0,
                 description: typeof entry?.description === "string" ? entry.description : "",
@@ -70,6 +70,10 @@ app.registerExtension({
 
         if (node.properties.columns === undefined) {
             node.properties.columns = 1;
+        }
+
+        if (node.properties.lora_color_root === undefined) {
+            node.properties.lora_color_root = "";
         }
 
         if (!Array.isArray(node.properties.multi_loras) || node.properties.multi_loras.length === 0) {
@@ -177,6 +181,62 @@ app.registerExtension({
             el.style.overflowY = "auto";
         }
 
+        function getFolderColor(loraName) {
+            if (!loraName) return "#1a1a1a";
+
+            const normName = loraName.replace(/\\/g, "/");
+            const rawRoot = (node.properties.lora_color_root || "").trim();
+            const normRoot = rawRoot.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+
+            const nameParts = normName.split("/").filter((p) => p && p.length > 0);
+            if (!nameParts.length) return "#1a1a1a";
+
+            let colorKey = null;
+            let matched = false;
+
+            if (normRoot) {
+                const rootParts = normRoot.split("/").filter((p) => p && p.length > 0);
+
+                for (let n = rootParts.length; n >= 1; n--) {
+                    const suffix = rootParts.slice(rootParts.length - n);
+                    if (suffix.length > nameParts.length) continue;
+
+                    let isMatch = true;
+                    for (let i = 0; i < suffix.length; i++) {
+                        if (nameParts[i] !== suffix[i]) {
+                            isMatch = false;
+                            break;
+                        }
+                    }
+
+                    if (isMatch) {
+                        matched = true;
+                        const relParts = nameParts.slice(suffix.length);
+
+                        if (relParts.length > 1) {
+                            colorKey = relParts[0];
+                        } else {
+                            colorKey = suffix[suffix.length - 1];
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if (!matched) {
+                colorKey = nameParts.length > 1 ? nameParts[0] : "root";
+            }
+
+            if (!colorKey) colorKey = "root";
+
+            let hash = 0;
+            for (let i = 0; i < colorKey.length; i++) {
+                hash = colorKey.charCodeAt(i) + ((hash << 5) - hash);
+            }
+            const h = Math.abs(hash) % 360;
+            return `hsl(${h}, 25%, 16%)`;
+        }
+
         const root = document.createElement("div");
         root.style.display = "flex";
         root.style.flexDirection = "column";
@@ -279,15 +339,50 @@ app.registerExtension({
             columnsSelect.appendChild(opt);
         }
 
-        columnsSelect.value = String(node.properties.columns || 1);
         columnsSelect.addEventListener("change", () => {
             node.properties.columns = parseInt(columnsSelect.value, 10) || 1;
             applyColumns();
             requestSync();
         });
 
+        const colorRootBtn = document.createElement("button");
+        colorRootBtn.type = "button";
+        styleButton(colorRootBtn);
+        colorRootBtn.title = "Set the root folder for color coding (relative to the loras directory, or an absolute path)";
+
+        function updateColorRootBtn() {
+            const rootVal = node.properties.lora_color_root;
+            colorRootBtn.textContent = rootVal ? `📁 ${rootVal}` : "📁 Set Color Root";
+        }
+        updateColorRootBtn();
+
+        colorRootBtn.addEventListener("click", () => {
+            const current = node.properties.lora_color_root || "";
+            const newRoot = window.prompt(
+                "Enter root folder for color coding (e.g. 'MINIMAX' or an absolute path ending in 'MINIMAX/'):",
+                current
+            );
+            if (newRoot !== null) {
+                node.properties.lora_color_root = newRoot.trim();
+                updateColorRootBtn();
+
+                const scrollTop = root.scrollTop;
+                renderList();
+                root.scrollTop = scrollTop;
+                syncHidden();
+                node.setDirtyCanvas(true);
+            }
+        });
+
+        function syncToolbarState() {
+            const cols = Math.min(4, Math.max(1, parseInt(node.properties.columns, 10) || 1));
+            columnsSelect.value = String(cols);
+            updateColorRootBtn();
+        }
+
         toolbar.appendChild(columnsLabel);
         toolbar.appendChild(columnsSelect);
+        toolbar.appendChild(colorRootBtn);
 
         root.appendChild(toolbar);
         root.appendChild(list);
@@ -395,7 +490,6 @@ app.registerExtension({
         }
 
         function fillSelect(select, selected) {
-            // Clear existing options
             select.innerHTML = "";
 
             const selectedValue = selected || "";
@@ -412,10 +506,8 @@ app.registerExtension({
                 select.appendChild(opt);
             }
 
-            // Set the selected value if available
             select.value = selectedValue;
 
-            // Make sure selection is correctly applied even when it's not in options
             if (select.value !== selectedValue) {
                 for (const opt of select.options) {
                     if (opt.value === selectedValue) {
@@ -470,122 +562,146 @@ app.registerExtension({
             }
         }
 
+        const DRAG_THRESHOLD_PX = 5;
+        let pendingDragStart = null;
         let dragIndex = null;
         let dragPointerActive = false;
+        let draggedRowElement = null;
+        let placeholder = null;
 
-        const ghost = document.createElement("div");
-        ghost.style.border = "2px dashed #4a9eff";
-        ghost.style.borderRadius = "6px";
-        ghost.style.minHeight = "48px";
-        ghost.style.boxSizing = "border-box";
-        ghost.style.pointerEvents = "none";
+        const currentRows = () =>
+            [...list.children].filter(
+                (c) => c !== placeholder && c !== draggedRowElement
+            );
 
-        const currentRows = () => [...list.children].filter((c) => c !== ghost);
-
-        function clearDropIndicators() {
-            ghost.remove();
-
-            for (const child of list.children) {
-                child.style.boxShadow = "none";
-            }
+        function createPlaceholder(width, height) {
+            const p = document.createElement("div");
+            p.style.width = `${width}px`;
+            p.style.height = `${height}px`;
+            p.style.backgroundColor = "rgba(74, 158, 255, 0.1)";
+            p.style.border = "2px dashed #4a9eff";
+            p.style.borderRadius = "6px";
+            p.style.boxSizing = "border-box";
+            p.style.pointerEvents = "none";
+            return p;
         }
 
-        function showDropTarget(hit) {
-            clearDropIndicators();
-
+        function getInsertionIndex(clientX, clientY) {
             const rows = currentRows();
-            const ref = hit.after ? rows[hit.index + 1] || null : rows[hit.index] || null;
+            if (!rows.length) return 0;
 
-            list.insertBefore(ghost, ref);
-            requestSync();
-        }
-
-        function rowAtPoint(clientY) {
-            const rows = currentRows();
-            if (!rows.length) return null;
+            const isGrid = list.style.display === "grid";
+            let minDistance = Infinity;
+            let bestIndex = 0;
 
             for (let i = 0; i < rows.length; i++) {
                 const rect = rows[i].getBoundingClientRect();
-                if (clientY >= rect.top && clientY <= rect.bottom) {
-                    return { row: rows[i], index: i, after: clientY > rect.top + rect.height / 2 };
-                }
-            }
 
-            const firstRect = rows[0].getBoundingClientRect();
-            const lastRect = rows[rows.length - 1].getBoundingClientRect();
+                let dx = 0;
+                let dy = 0;
+                if (clientX < rect.left) dx = rect.left - clientX;
+                else if (clientX > rect.right) dx = clientX - rect.right;
 
-            if (clientY < firstRect.top) return { row: rows[0], index: 0, after: false };
-            if (clientY > lastRect.bottom) {
-                return { row: rows[rows.length - 1], index: rows.length - 1, after: true };
-            }
+                if (clientY < rect.top) dy = rect.top - clientY;
+                else if (clientY > rect.bottom) dy = clientY - rect.bottom;
 
-            return null;
-        }
+                const dist = Math.hypot(dx, dy);
 
-        const onDragPointerMove = (e) => {
-            if (!dragPointerActive || dragIndex === null) return;
+                if (dist < minDistance) {
+                    minDistance = dist;
 
-            const hit = rowAtPoint(e.clientY);
-            if (!hit) {
-                clearDropIndicators();
-                return;
-            }
-
-            showDropTarget(hit);
-        };
-
-        const onDragPointerUp = (e) => {
-            if (!dragPointerActive) return;
-
-            dragPointerActive = false;
-
-            const from = dragIndex;
-            dragIndex = null;
-            clearDropIndicators();
-
-            const draggedRow = from !== null && from >= 0 ? currentRows()[from] : null;
-            if (draggedRow) draggedRow.style.opacity = "";
-
-            if (from !== null) {
-                const hit = rowAtPoint(e.clientY);
-
-                if (hit) {
-                    let target = hit.after ? hit.index + 1 : hit.index;
-                    if (from < target) target -= 1;
-
-                    if (target !== from) {
-                        moveEntry(from, target);
+                    if (isGrid) {
+                        if (clientX < rect.left + rect.width / 2) {
+                            bestIndex = i;
+                        } else {
+                            bestIndex = i + 1;
+                        }
+                    } else {
+                        if (clientY < rect.top + rect.height / 2) {
+                            bestIndex = i;
+                        } else {
+                            bestIndex = i + 1;
+                        }
                     }
                 }
             }
-        };
 
-        function moveEntry(fromIndex, toIndex) {
-            const arr = node.properties.multi_loras;
+            return bestIndex;
+        }
 
-            if (toIndex < 0 || toIndex >= arr.length) return;
+        const onDragPointerMove = (e) => {
+            if (pendingDragStart && !dragPointerActive) {
+                const dx = e.clientX - pendingDragStart.x;
+                const dy = e.clientY - pendingDragStart.y;
+                if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) {
+                    return;
+                }
 
-            const item = arr.splice(fromIndex, 1)[0];
-            arr.splice(toIndex, 0, item);
+                dragIndex = pendingDragStart.idx;
+                draggedRowElement = pendingDragStart.row;
+                dragPointerActive = true;
 
-            const rowEls = currentRows();
-            const moved = rowEls[fromIndex];
-            const refIndex = fromIndex > toIndex ? toIndex : toIndex + 1;
-            const ref = refIndex < rowEls.length ? rowEls[refIndex] : null;
+                const rect = draggedRowElement.getBoundingClientRect();
+                placeholder = createPlaceholder(rect.width, rect.height);
+                list.insertBefore(placeholder, draggedRowElement);
+                draggedRowElement.style.display = "none";
 
-            if (moved) {
-                moved.style.opacity = "";
-                list.insertBefore(moved, ref);
+                pendingDragStart = null;
             }
 
-            syncHidden();
-        }
+            if (!dragPointerActive || dragIndex === null) return;
+            e.preventDefault();
+
+            const insertIdx = getInsertionIndex(e.clientX, e.clientY);
+            const rows = currentRows();
+
+            if (insertIdx < rows.length) {
+                if (rows[insertIdx].previousSibling !== placeholder) {
+                    list.insertBefore(placeholder, rows[insertIdx]);
+                }
+            } else {
+                if (list.lastChild !== placeholder) {
+                    list.appendChild(placeholder);
+                }
+            }
+        };
+
+        const onDragPointerUp = (e) => {
+            pendingDragStart = null;
+
+            if (!dragPointerActive) return;
+            dragPointerActive = false;
+
+            if (placeholder && draggedRowElement) {
+                const insertIdx = getInsertionIndex(e.clientX, e.clientY);
+                const arr = node.properties.multi_loras;
+
+                if (insertIdx !== dragIndex) {
+                    const item = arr.splice(dragIndex, 1)[0];
+                    arr.splice(insertIdx, 0, item);
+                    syncHidden();
+
+                    const scrollTop = root.scrollTop;
+                    renderList();
+                    root.scrollTop = scrollTop;
+                } else {
+                    placeholder.remove();
+                    draggedRowElement.style.display = "";
+                }
+            }
+
+            dragIndex = null;
+            draggedRowElement = null;
+            placeholder = null;
+        };
 
         function applyRowState(row, entry) {
             if (entry.enabled) {
                 row.style.opacity = "1";
                 row.style.filter = "none";
-                row.style.backgroundColor = "#1a1a1a";
+
+                const bgColor = getFolderColor(entry.lora_name);
+                row.style.backgroundColor = bgColor;
                 row.style.border = "1px solid #363636";
             } else {
                 row.style.opacity = "0.38";
@@ -620,6 +736,7 @@ app.registerExtension({
             row.style.borderRadius = "6px";
             row.style.boxSizing = "border-box";
 
+            row.__entry = entry;
             applyRowState(row, entry);
 
             const topLine = document.createElement("div");
@@ -639,15 +756,13 @@ app.registerExtension({
             enable.style.width = "36px";
             enable.style.height = "36px";
 
-            // Create a container for the dropdown with search functionality
             const dropdownContainer = document.createElement("div");
             dropdownContainer.style.display = "flex";
             dropdownContainer.style.flexDirection = "column";
             dropdownContainer.style.gap = "4px";
             dropdownContainer.style.flex = "1";
             dropdownContainer.style.minWidth = "140px";
-            
-            // Search input field
+
             const searchInput = document.createElement("input");
             searchInput.type = "text";
             searchInput.placeholder = "Search LoRAs...";
@@ -655,29 +770,25 @@ app.registerExtension({
             styleSearchInput(searchInput);
             searchInput.style.width = "100%";
             searchInput.style.marginBottom = "0";
-            
-            // Dropdown element
+
             const select = document.createElement("select");
             select.style.flex = "1";
             select.style.minWidth = "140px";
             select.title = "LoRA name";
             styleControl(select);
-            
-            // Add event listener for search filtering
+
             searchInput.addEventListener("input", (e) => {
                 const searchTerm = e.target.value.toLowerCase();
                 const options = select.options;
                 const previousValue = select.value;
-                
+
                 let firstMatchFound = false;
-                
-                // Filter dropdown options based on the search term
+
                 for (let i = 0; i < options.length; i++) {
                     const optionText = options[i].textContent.toLowerCase();
                     if (optionText.includes(searchTerm)) {
                         options[i].style.display = "";
-                        
-                        // Select first match when no selection exists
+
                         if (!firstMatchFound && searchTerm) {
                             select.value = options[i].value;
                             firstMatchFound = true;
@@ -686,31 +797,26 @@ app.registerExtension({
                         options[i].style.display = "none";
                     }
                 }
-                
-                // If no matches and we had a value, clear selection
+
                 if (!firstMatchFound && searchTerm) {
-                    select.selectedIndex = -1;  // Clear selection
+                    select.selectedIndex = -1;
                 }
 
                 if (select.value !== previousValue) {
                     applySelection();
                 }
             });
-            
-            // Handle when user selects an option from the dropdown
+
             select.addEventListener("change", (e) => {
-                // When user manually selects something, clear search to show full list again
                 if (searchInput.value !== "") {
                     searchInput.value = "";
-                    
-                    // Reset all options to visible - get fresh reference to options
                     const options = select.options;
                     for (let i = 0; i < options.length; i++) {
                         options[i].style.display = "";
                     }
                 }
             });
-            
+
             dropdownContainer.appendChild(searchInput);
             dropdownContainer.appendChild(select);
 
@@ -811,19 +917,20 @@ app.registerExtension({
 
             const previewWrap = document.createElement("div");
             previewWrap.style.display = "none";
-            previewWrap.style.flex = "1";
-            previewWrap.style.minWidth = "0";
+            previewWrap.style.width = "100%";
             previewWrap.style.position = "relative";
-            previewWrap.style.alignItems = "flex-start";
+            previewWrap.style.marginTop = "4px";
 
             const previewStrip = document.createElement("div");
+            previewStrip.classList.add("magik-preview-strip");
             previewStrip.style.display = "flex";
             previewStrip.style.flexDirection = "row";
             previewStrip.style.gap = "6px";
             previewStrip.style.alignItems = "center";
             previewStrip.style.width = "100%";
             previewStrip.style.overflowX = "auto";
-            previewStrip.style.overflowY = "hidden";
+            previewStrip.style.overflowY = "visible";
+            previewStrip.style.paddingBottom = "4px";
             previewStrip.style.boxSizing = "border-box";
 
             const linkBtn = document.createElement("button");
@@ -855,26 +962,15 @@ app.registerExtension({
                 exportBtn.style.color = on ? "#fff" : "#ddd";
             }
 
-            const clearBtn = document.createElement("button");
-            clearBtn.type = "button";
-            clearBtn.textContent = "✕";
-            clearBtn.title = "Remove custom previews (revert to sidecar images or placeholder)";
-            styleSmallBtn(clearBtn);
-            clearBtn.style.position = "absolute";
-            clearBtn.style.top = "2px";
-            clearBtn.style.left = "2px";
-            clearBtn.style.width = "22px";
-            clearBtn.style.display = "none";
-
             const fileInput = document.createElement("input");
             fileInput.type = "file";
             fileInput.accept = "image/*,video/*";
+            fileInput.multiple = true;
             fileInput.style.display = "none";
 
             previewWrap.appendChild(previewStrip);
             previewWrap.appendChild(linkBtn);
             previewWrap.appendChild(exportBtn);
-            previewWrap.appendChild(clearBtn);
 
             function previewURL(name, index, token) {
                 return api.apiURL(
@@ -882,17 +978,24 @@ app.registerExtension({
                 );
             }
 
+            let draggedPreviewIndex = null;
+
             function makeThumb(name, p) {
                 const cell = document.createElement("div");
+                cell.dataset.previewCell = "true";
                 cell.style.position = "relative";
                 cell.style.flex = "0 0 auto";
+                cell.addEventListener("pointerdown", (e) => e.stopPropagation());
 
                 let media;
 
                 if (p.kind === "video") {
                     media = document.createElement("video");
                     media.controls = true;
-                    media.preload = "metadata";
+                    media.autoplay = true;
+                    media.muted = true;
+                    media.loop = true;
+                    media.preload = "auto";
                     media.src = previewURL(name, p.index, p.token);
                 } else {
                     media = document.createElement("img");
@@ -919,13 +1022,117 @@ app.registerExtension({
 
                 cell.appendChild(media);
 
+                if (p.custom && p.file) {
+                    const removePreviewBtn = document.createElement("button");
+                    removePreviewBtn.type = "button";
+                    removePreviewBtn.textContent = "✕";
+                    removePreviewBtn.title = "Remove this preview";
+                    styleSmallBtn(removePreviewBtn);
+                    removePreviewBtn.style.position = "absolute";
+                    removePreviewBtn.style.top = "2px";
+                    removePreviewBtn.style.right = "2px";
+                    removePreviewBtn.style.width = "22px";
+                    removePreviewBtn.style.backgroundColor = "rgba(0,0,0,0.6)";
+                    removePreviewBtn.style.borderColor = "rgba(255,255,255,0.2)";
+
+                    removePreviewBtn.addEventListener("click", async (e) => {
+                        e.stopPropagation();
+                        if (!confirm("Remove this preview image/video?")) return;
+
+                        try {
+                            const response = await api.fetchApi(
+                                `/magik_extended_lora_loader/set_lora_preview?name=${encodeURIComponent(name)}&file=${encodeURIComponent(p.file)}`,
+                                { method: "DELETE" }
+                            );
+
+                            if (!response.ok) {
+                                notify("error", `Failed to remove preview: ${await readError(response)}`);
+                                return;
+                            }
+
+                            await refreshPreview();
+                        } catch (error) {
+                            console.error("Failed to remove preview:", error);
+                            notify("error", "Failed to remove preview (see console)");
+                        }
+                    });
+
+                    cell.appendChild(removePreviewBtn);
+
+                    cell.draggable = true;
+                    cell.dataset.custom = "true";
+                    cell.dataset.file = p.file;
+                    cell.dataset.index = p.index;
+
+                    cell.addEventListener('dragstart', (e) => {
+                        draggedPreviewIndex = p.index;
+                        e.dataTransfer.effectAllowed = 'move';
+                        cell.style.opacity = "0.5";
+                        e.stopPropagation();
+                    });
+                    cell.addEventListener('dragend', () => {
+                        draggedPreviewIndex = null;
+                        cell.style.opacity = "1";
+                        cell.style.outline = "none";
+                    });
+                    cell.addEventListener('dragover', (e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        e.dataTransfer.dropEffect = 'move';
+                        cell.style.outline = "2px solid #4a9eff";
+                        cell.style.outlineOffset = "2px";
+                    });
+                    cell.addEventListener('dragleave', (e) => {
+                        cell.style.outline = "none";
+                    });
+                    cell.addEventListener('drop', async (e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        cell.style.outline = "none";
+
+                        const targetIndex = p.index;
+                        if (draggedPreviewIndex !== null && draggedPreviewIndex !== targetIndex) {
+                            const customCells = Array.from(previewStrip.children).filter(c => c.dataset.custom === "true");
+                            const fromIdx = customCells.findIndex(c => parseInt(c.dataset.index) === draggedPreviewIndex);
+                            const toIdx = customCells.findIndex(c => parseInt(c.dataset.index) === targetIndex);
+
+                            if (fromIdx !== -1 && toIdx !== -1) {
+                                const [moved] = customCells.splice(fromIdx, 1);
+                                customCells.splice(toIdx, 0, moved);
+
+                                const fileNames = customCells.map(c => c.dataset.file);
+                                try {
+                                    const response = await api.fetchApi(
+                                        `/magik_extended_lora_loader/reorder_lora_preview?name=${encodeURIComponent(name)}`,
+                                        {
+                                            method: "POST",
+                                            headers: { "Content-Type": "application/json" },
+                                            body: JSON.stringify({ files: fileNames })
+                                        }
+                                    );
+                                    if (response.ok) {
+                                        await refreshPreview();
+                                    } else {
+                                        notify("error", "Failed to reorder previews");
+                                    }
+                                } catch (err) {
+                                    console.error("Failed to reorder previews:", err);
+                                }
+                            }
+                        }
+                    });
+                } else {
+                    cell.dataset.custom = "false";
+                }
+
                 return cell;
             }
 
             function makeAddCell() {
                 const cell = document.createElement("div");
+                cell.dataset.previewCell = "true";
                 cell.textContent = "+";
-                cell.title = "Add a preview image/video";
+                cell.title = "Add preview image(s)/video(s)";
                 cell.style.flex = "0 0 auto";
                 cell.style.width = "40px";
                 cell.style.height = "144px";
@@ -987,11 +1194,10 @@ app.registerExtension({
 
                 previewStrip.appendChild(makeAddCell());
 
-                previewWrap.style.display = "flex";
+                previewWrap.style.display = "block";
                 linkBtn.style.display = "block";
                 exportBtn.style.display = "block";
                 updateExportBtn();
-                clearBtn.style.display = previews.some((p) => p.custom) ? "block" : "none";
                 requestSync();
             }
 
@@ -1036,39 +1242,20 @@ app.registerExtension({
                 syncHidden();
             });
 
-            clearBtn.addEventListener("click", async (e) => {
-                e.stopPropagation();
-
-                const name = select.value;
-                if (!name) return;
-
-                try {
-                    const response = await api.fetchApi(
-                        `/magik_extended_lora_loader/set_lora_preview?name=${encodeURIComponent(name)}`,
-                        { method: "DELETE" }
-                    );
-
-                    if (!response.ok) {
-                        notify("error", `Failed to clear preview: ${await readError(response)}`);
-                        return;
-                    }
-
-                    await refreshPreview();
-                } catch (error) {
-                    console.error("Failed to clear preview:", error);
-                    notify("error", "Failed to clear preview (see console)");
-                }
-            });
-
+            // Multi-upload fix: snapshot the FileList into a real array BEFORE
+            // clearing the input, because input.value = "" empties the live
+            // FileList object that input.files points to.
             fileInput.addEventListener("change", async () => {
                 const name = select.value;
-                const file = fileInput.files && fileInput.files[0];
+                const filesArr = fileInput.files ? Array.from(fileInput.files) : [];
                 fileInput.value = "";
 
-                if (!name || !file) return;
+                if (!name || filesArr.length === 0) return;
 
                 const form = new FormData();
-                form.append("file", file);
+                for (const file of filesArr) {
+                    form.append("file", file);
+                }
 
                 try {
                     const response = await api.fetchApi(
@@ -1077,15 +1264,15 @@ app.registerExtension({
                     );
 
                     if (!response.ok) {
-                        notify("error", `Failed to save preview: ${await readError(response)}`);
+                        notify("error", `Failed to save previews: ${await readError(response)}`);
                         return;
                     }
 
-                    notify("success", `Preview saved for ${name}`);
+                    notify("success", `${filesArr.length} preview(s) saved for ${name}`);
                     await refreshPreview();
                 } catch (error) {
-                    console.error("Failed to save preview:", error);
-                    notify("error", "Failed to save preview (see console)");
+                    console.error("Failed to save previews:", error);
+                    notify("error", "Failed to save previews (see console)");
                 }
             });
 
@@ -1097,6 +1284,7 @@ app.registerExtension({
 
             const applySelection = () => {
                 entry.lora_name = select.value;
+                applyRowState(row, entry);
                 refreshPreview();
                 syncHidden();
             };
@@ -1113,26 +1301,23 @@ app.registerExtension({
                 syncHidden();
             });
 
-            const startDrag = (e) => {
+            const prepareDrag = (e) => {
                 if (e.button !== 0) return;
-
                 const idx = currentRows().indexOf(row);
                 if (idx < 0) return;
 
                 e.preventDefault();
                 e.stopPropagation();
 
-                dragIndex = idx;
-                dragPointerActive = true;
-                row.style.opacity = "0.5";
+                pendingDragStart = { x: e.clientX, y: e.clientY, idx, row };
             };
 
-            grip.addEventListener("pointerdown", startDrag);
+            grip.addEventListener("pointerdown", prepareDrag);
 
             row.style.cursor = "grab";
             row.addEventListener("pointerdown", (e) => {
-                if (e.target.closest("input, select, button, textarea, label, a, img, video")) return;
-                startDrag(e);
+                if (e.target.closest("input, select, button, textarea, label, a, img, video, [data-preview-cell='true']")) return;
+                prepareDrag(e);
             });
 
             rowTrigArea.addEventListener("input", () => {
@@ -1177,7 +1362,8 @@ app.registerExtension({
             list.innerHTML = "";
 
             node.properties.multi_loras.forEach((entry) => {
-                list.appendChild(createRow(entry));
+                const row = createRow(entry);
+                list.appendChild(row);
             });
 
             requestSync();
@@ -1428,6 +1614,12 @@ app.registerExtension({
             "wheel",
             (e) => {
                 const target = e.target;
+
+                if (target.closest(".magik-preview-strip")) {
+                    e.stopPropagation();
+                    return;
+                }
+
                 let shouldZoom = true;
 
                 if (target.tagName === "TEXTAREA") {
@@ -1630,10 +1822,15 @@ app.registerExtension({
                     node.properties.multi_loras = [createEmptyEntry()];
                 }
 
+                if (node.properties.lora_color_root === undefined) {
+                    node.properties.lora_color_root = "";
+                }
+
                 descArea.value = node.properties.multi_description || "";
 
                 applySavedDescHeight();
                 hideServiceWidgets();
+                syncToolbarState();
                 applyColumns();
                 renderList();
                 syncHidden();
@@ -1690,9 +1887,14 @@ app.registerExtension({
                 node.properties.multi_loras = [createEmptyEntry()];
             }
 
+            if (node.properties.lora_color_root === undefined) {
+                node.properties.lora_color_root = "";
+            }
+
             descArea.value = node.properties.multi_description || "";
 
             applySavedDescHeight();
+            syncToolbarState();
             applyColumns();
             renderList();
             syncHidden();
