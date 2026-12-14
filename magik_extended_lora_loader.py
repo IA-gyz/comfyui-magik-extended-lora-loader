@@ -2,6 +2,7 @@
 import hashlib
 import json
 import logging
+import math
 import os
 import tempfile
 import threading
@@ -16,8 +17,11 @@ STACK_PRESETS_FILENAME = "stack_presets.json"
 MAX_PRESET_NAME_LENGTH = 100
 STACK_PRESETS_LOCK = threading.Lock()
 PREVIEW_LINKS_FILENAME = "preview_links.json"
-DEFAULT_PREVIEWS_DIR = "/home/toto/Documents/lora previews"
 PREVIEWS_DIR_ENV_VAR = "MAGIK_EXTENDED_LORA_PREVIEWS_DIR"
+STRENGTH_DEFAULT = 1.0
+STRENGTH_MIN = -100.0
+STRENGTH_MAX = 100.0
+FALSE_STRINGS = ("false", "0", "no", "off")
 PREVIEW_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 PREVIEW_VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".m4v"}
 MAX_PREVIEW_UPLOAD_BYTES = 64 * 1024 * 1024
@@ -98,7 +102,10 @@ def _preview_links_path():
 
 
 def _previews_dir():
-    return os.environ.get(PREVIEWS_DIR_ENV_VAR) or DEFAULT_PREVIEWS_DIR
+    override = os.environ.get(PREVIEWS_DIR_ENV_VAR)
+    if override:
+        return override
+    return os.path.join(_data_dir(), "previews")
 
 
 def load_preview_links():
@@ -141,10 +148,16 @@ def _sidecar_cover_paths(full_lora_path):
     ]
 
     paths = []
+    seen_real_paths = set()
     for ext in possible_extensions:
         img_path = clean_base_path + ext
         if os.path.exists(img_path):
-            paths.append(img_path)
+            # Case-insensitive filesystems make .png and .PNG resolve to the
+            # same file; keep the first match only.
+            real_path = os.path.realpath(img_path)
+            if real_path not in seen_real_paths:
+                seen_real_paths.add(real_path)
+                paths.append(img_path)
 
     return paths
 
@@ -202,6 +215,26 @@ def _preview_token(path):
         return "0"
 
 
+def _coerce_strength(value):
+    """Parse a LoRA strength: invalid, None, or non-finite values fall back to
+    the default; finite values are clamped to the strength widget's range."""
+    try:
+        strength = float(value)
+    except (TypeError, ValueError):
+        return STRENGTH_DEFAULT
+    if not math.isfinite(strength):
+        return STRENGTH_DEFAULT
+    return max(STRENGTH_MIN, min(STRENGTH_MAX, strength))
+
+
+def _coerce_flag(value):
+    """Normalize an enabled/export flag exactly as the node runtime interprets
+    it: string forms are parsed, everything else uses truthiness."""
+    if isinstance(value, str):
+        return value.strip().lower() not in FALSE_STRINGS
+    return bool(value)
+
+
 def _clean_preset_name(value):
     name = str(value).strip() if value is not None else ""
     if not name or len(name) > MAX_PRESET_NAME_LENGTH:
@@ -222,14 +255,11 @@ def _sanitize_stack_preset(data):
         if not isinstance(entry, dict):
             continue
 
-        try:
-            strength = float(entry.get("strength_model", 1.0))
-        except ValueError:
-            strength = 1.0
+        strength = _coerce_strength(entry.get("strength_model"))
 
         clean_entry = {
-            "enabled": entry.get("enabled", True) is not False,
-            "export": entry.get("export", True) is not False,
+            "enabled": _coerce_flag(entry.get("enabled", True)),
+            "export": _coerce_flag(entry.get("export", True)),
             "lora_name": entry.get("lora_name") if isinstance(entry.get("lora_name"), str) else "",
             "strength_model": strength,
             "description": entry.get("description") if isinstance(entry.get("description"), str) else "",
@@ -335,22 +365,14 @@ class MagikExtendedLoraLoader(LoraLoaderModelOnly):
             if not isinstance(entry, dict):
                 continue
 
-            enabled = entry.get("enabled", True)
-            if isinstance(enabled, str):
-                enabled = enabled.strip().lower() not in ("false", "0", "no", "off")
+            enabled = _coerce_flag(entry.get("enabled", True))
 
             lora_name = self._clean_text(entry.get("lora_name", ""))
             if not enabled or not lora_name:
                 continue
 
-            try:
-                strength_model = float(entry.get("strength_model", 1.0))
-            except ValueError:
-                strength_model = 1.0
-
-            export_enabled = entry.get("export", True)
-            if isinstance(export_enabled, str):
-                export_enabled = export_enabled.strip().lower() not in ("false", "0", "no", "off")
+            strength_model = _coerce_strength(entry.get("strength_model"))
+            export_enabled = _coerce_flag(entry.get("export", True))
 
             full_lora_path = folder_paths.get_full_path("loras", lora_name)
             if (
@@ -396,7 +418,9 @@ class GetLoraCoverEndpoint(web.View):
 
         sidecar = _sidecar_cover_path(full_lora_path)
         if sidecar:
-            return web.FileResponse(sidecar)
+            response = web.FileResponse(sidecar)
+            response.headers["Cache-Control"] = "public, max-age=86400"
+            return response
 
         return web.Response(status=404, text="No cover")
 
@@ -537,7 +561,10 @@ class SetLoraPreviewEndpoint(web.View):
 
         uploaded_links = []
         previews_dir = _previews_dir()
-        os.makedirs(previews_dir, exist_ok=True)
+        try:
+            os.makedirs(previews_dir, exist_ok=True)
+        except OSError as e:
+            return web.Response(status=500, text=f"Failed to create previews directory: {e}")
 
         for upload in uploads:
             if not getattr(upload, "filename", ""):
@@ -601,11 +628,22 @@ class SetLoraPreviewEndpoint(web.View):
                 links[lora_name] = link
                 save_preview_links(links)
         except Exception as e:
+            # Links could not be persisted; do not leave orphaned files behind.
+            for uploaded_link in uploaded_links:
+                orphan_path = os.path.join(previews_dir, uploaded_link["file"])
+                if _is_within_directory(previews_dir, orphan_path):
+                    try:
+                        os.remove(orphan_path)
+                    except OSError:
+                        pass
             return web.Response(status=500, text=f"Failed to save preview links: {e}")
 
         return web.json_response({"name": lora_name, "files": uploaded_links})
 
     async def delete(self):
+        # Unlike the read/upload endpoints, deletion intentionally does not
+        # require the LoRA file to still exist: links must stay removable
+        # after a LoRA has been deleted from disk.
         lora_name = self.request.query.get("name", "")
         if not lora_name:
             return web.Response(status=400, text="Missing 'name'")
@@ -683,6 +721,9 @@ class ReorderLoraPreviewEndpoint(web.View):
         except Exception:
             return web.Response(status=400, text="Invalid JSON body")
         
+        if not isinstance(payload, dict):
+            return web.Response(status=400, text="Body must be an object")
+
         files = payload.get("files")
         if not isinstance(files, list):
             return web.Response(status=400, text="'files' must be a list")

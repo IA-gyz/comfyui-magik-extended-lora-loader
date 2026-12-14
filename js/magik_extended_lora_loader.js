@@ -611,7 +611,13 @@ app.registerExtension({
                     minDistance = dist;
 
                     if (isGrid) {
-                        if (clientX < rect.left + rect.width / 2) {
+                        if (clientY < rect.top) {
+                            // above the card -> insert before it
+                            bestIndex = i;
+                        } else if (clientY > rect.bottom) {
+                            // below the card -> insert after it
+                            bestIndex = i + 1;
+                        } else if (clientX < rect.left + rect.width / 2) {
                             bestIndex = i;
                         } else {
                             bestIndex = i + 1;
